@@ -1,0 +1,150 @@
+{
+  "id": "devspace-foundation-speed",
+  "name": "DevSpace Foundation Speed",
+  "version": "1.0.0",
+  "description": "Speed-focused foundation infrastructure: persistent task checkpoints, strict test/build evidence cache, incremental repository hot index, test sharding, fast environment doctor, and timing dashboard.",
+  "skills": ["skills"],
+  "tools": [
+    {
+      "name": "checkpoint",
+      "description": "Save, load, list, or delete a durable project task checkpoint without touching the repository working tree.",
+      "command": "node",
+      "args": ["tools/checkpoint.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["action", "repoPath"],
+        "properties": {
+          "action": {"type": "string", "enum": ["save", "load", "list", "delete"]},
+          "repoPath": {"type": "string", "minLength": 1},
+          "taskId": {"type": "string", "minLength": 1, "maxLength": 160},
+          "data": {"type": "object"}
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 30000
+    },
+    {
+      "name": "evidence-cache",
+      "description": "Strictly reuse prior build/test evidence only when repo state, command signature, and runtime fingerprint match.",
+      "command": "node",
+      "args": ["tools/cache.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["action", "repoPath"],
+        "properties": {
+          "action": {"type": "string", "enum": ["lookup", "store", "stats", "clear"]},
+          "repoPath": {"type": "string", "minLength": 1},
+          "signature": {"type": "string", "minLength": 1, "maxLength": 2000},
+          "result": {"type": "object"}
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 30000
+    },
+    {
+      "name": "repo-index",
+      "description": "Build, incrementally update, query, or inspect a compact AI-friendly repository hot index.",
+      "command": "node",
+      "args": ["tools/repo-index.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["action", "repoPath"],
+        "properties": {
+          "action": {"type": "string", "enum": ["build", "update", "query", "status"]},
+          "repoPath": {"type": "string", "minLength": 1},
+          "query": {"type": "string", "maxLength": 1000},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 120000
+    },
+    {
+      "name": "test-shard",
+      "description": "Detect supported test frameworks and run safe parallel test sharding for pytest, CTest, or Cargo.",
+      "command": "node",
+      "args": ["tools/test-shard.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["action", "repoPath"],
+        "properties": {
+          "action": {"type": "string", "enum": ["detect", "run"]},
+          "repoPath": {"type": "string", "minLength": 1},
+          "framework": {"type": "string", "enum": ["auto", "pytest", "ctest", "cargo"]},
+          "workers": {"type": "integer", "minimum": 1, "maximum": 64},
+          "dist": {"type": "string", "enum": ["load", "loadscope", "loadfile", "worksteal"]},
+          "extraArgs": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 1000}}
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 300000
+    },
+    {
+      "name": "doctor",
+      "description": "Run a fast parallel environment health check for Git, GitHub CLI, Python, Node, DevSpace, and optional speed tools.",
+      "command": "node",
+      "args": ["tools/doctor.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repoPath": {"type": "string", "minLength": 1},
+          "deep": {"type": "boolean"}
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 60000
+    },
+    {
+      "name": "timing",
+      "description": "Read the shared speed ledger, aggregate bottlenecks, or benchmark one command with hyperfine when available.",
+      "command": "node",
+      "args": ["tools/timing.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+          "action": {"type": "string", "enum": ["summary", "history", "benchmark"]},
+          "repoPath": {"type": "string", "minLength": 1},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+          "executable": {"type": "string", "minLength": 1, "maxLength": 1000},
+          "args": {"type": "array", "maxItems": 64, "items": {"type": "string", "maxLength": 1000}},
+          "runs": {"type": "integer", "minimum": 2, "maximum": 100}
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 300000
+    },
+    {
+      "name": "setup-speed-tools",
+      "description": "Narrow Windows installer/status adapter for approved speed dependencies: sccache, mise, hyperfine, and pytest-xdist for an explicitly selected Python environment.",
+      "command": "node",
+      "args": ["tools/setup.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["action", "items"],
+        "properties": {
+          "action": {"type": "string", "enum": ["status", "install"]},
+          "items": {"type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true, "items": {"type": "string", "enum": ["sccache", "mise", "hyperfine", "pytest-xdist"]}},
+          "repoPath": {"type": "string", "minLength": 1},
+          "pythonExe": {"type": "string", "minLength": 1, "maxLength": 2000}
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 300000
+    }
+  ]
+}

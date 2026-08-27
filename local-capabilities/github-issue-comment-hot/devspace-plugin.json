@@ -1,0 +1,27 @@
+{
+  "id": "github-issue-comment-hot",
+  "name": "GitHub Issue Comment Hot Adapter",
+  "version": "1.0.0",
+  "description": "Narrow GitHub mutation adapter: add one comment to one issue using the authenticated gh CLI, without shell interpolation.",
+  "tools": [
+    {
+      "name": "comment",
+      "description": "Add a GitHub issue comment in the repository at repoPath. Requires explicit issue number and body.",
+      "command": "node",
+      "args": ["comment.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["repoPath", "issue", "body"],
+        "properties": {
+          "repoPath": { "type": "string" },
+          "issue": { "type": "integer", "minimum": 1 },
+          "body": { "type": "string", "minLength": 1, "maxLength": 30000 }
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 60000
+    }
+  ]
+}

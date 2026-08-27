@@ -1,0 +1,41 @@
+{
+  "id": "ai-work-lease-hot",
+  "name": "AI Work Lease Hot Adapter",
+  "version": "1.0.0",
+  "description": "Hot-loaded adapter for DevSpace AI_WORK_REGISTRY lease status/acquire/heartbeat/release using the native AiWorkLeaseCoordinator implementation.",
+  "tools": [
+    {
+      "name": "lease",
+      "description": "Read or safely mutate AI_WORK_REGISTRY v2 using remote-branch CAS without touching the checkout working tree.",
+      "command": "node",
+      "args": ["lease.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["repoPath", "action"],
+        "properties": {
+          "repoPath": { "type": "string" },
+          "action": { "type": "string", "enum": ["status", "acquire", "heartbeat", "release"] },
+          "branch": { "type": "string" },
+          "registryPath": { "type": "string" },
+          "remote": { "type": "string" },
+          "leaseId": { "type": "string" },
+          "holderType": { "type": "string" },
+          "holderIdentity": { "type": "string" },
+          "workId": { "type": "string" },
+          "taskRef": { "type": "string" },
+          "lane": { "type": "string" },
+          "baseMain": { "type": "string" },
+          "workingBranch": { "type": "string" },
+          "writePaths": { "type": "array", "items": { "type": "string" } },
+          "coordinationKeys": { "type": "array", "items": { "type": "string" } },
+          "exclusiveResources": { "type": "array", "items": { "type": "string" } },
+          "result": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 60000
+    }
+  ]
+}

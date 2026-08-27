@@ -1,0 +1,27 @@
+{
+  "id": "sts1-fresh50-publish-hot",
+  "name": "STS1 Fresh50 Publish Hot Adapter",
+  "version": "1.0.0",
+  "description": "One-purpose GitHub mutation adapter for the STS1 frozen-vocab fresh-50 baseline script on the worker-lifecycle diagnostic branch only. Verifies exact remote head before updating through authenticated gh without shell interpolation.",
+  "tools": [
+    {
+      "name": "publish",
+      "description": "Publish only scripts/sts1/reproduce_jialeiv_baseline_v0.py to gpt/sts1-baseline-v0-worker-lifecycle-diagnostic after exact remote-head verification.",
+      "command": "node",
+      "args": ["publish.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["repoPath", "expectedHead", "message"],
+        "properties": {
+          "repoPath": { "type": "string", "minLength": 1 },
+          "expectedHead": { "type": "string", "pattern": "^[0-9a-fA-F]{40}$" },
+          "message": { "type": "string", "minLength": 1, "maxLength": 200 }
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 60000
+    }
+  ]
+}
