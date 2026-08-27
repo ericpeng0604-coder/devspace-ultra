@@ -11,6 +11,7 @@ const WAIT_FOREVER = -1;
 const WORKER_HEARTBEAT_MS = 20_000;
 const WORKER_CHECKPOINT_MIN_MS = 20 * 60_000;
 const WORKER_CHECKPOINT_JITTER_MS = 5 * 60_000;
+const DEFAULT_GOAL_RELAY_TIME_GUARD_MS = 22 * 60_000;
 const WORKER_OFFER_LEASE_MS = 60_000;
 const BROWSER_BIND_TTL_MS = 10 * 60_000;
 export const CHAT_SWARM_WORKER_UI_URI = "ui://devspace/chat-swarm-worker.html";
@@ -99,7 +100,8 @@ function relayPrompt(goal, legId, checkpoint) {
         goal.prompt,
         "",
         "LEG HANDOFF POLICY:",
-        "Plan this leg so useful progress can be checkpointed within roughly 15–20 minutes; this is not a hard timeout.",
+        "Plan this leg so useful progress can be checkpointed within roughly 15–20 minutes.",
+        "A backend Time Guard normally requests handoff around 22 minutes so there is time to save a truthful checkpoint before the worker conversation reaches its practical limit.",
         "If the Goal is not finished before you stop, submit PARTIAL with DONE_SO_FAR, REMAINING, EVIDENCE, BLOCKER, and NEXT_SAFE_ACTION.",
         "PARTIAL is never DONE. Do not restart work already proven by the checkpoint unless its evidence is stale.",
     ].join("\n");
@@ -110,6 +112,12 @@ function workerCheckpointWaitMs() {
         return override;
     const sample = randomBytes(4).readUInt32BE(0) / 0x1_0000_0000;
     return WORKER_CHECKPOINT_MIN_MS + Math.floor(sample * WORKER_CHECKPOINT_JITTER_MS);
+}
+function goalRelayTimeGuardMs() {
+    const override = Number(process.env.DEVSPACE_GOAL_RELAY_TIME_GUARD_MS ?? "");
+    if (Number.isInteger(override) && override >= 1_000)
+        return override;
+    return DEFAULT_GOAL_RELAY_TIME_GUARD_MS;
 }
 function textResult(structuredContent, text) {
     return {
@@ -257,12 +265,20 @@ function newState() {
 }
 
 export class ChatSwarmCoordinator {
-    constructor({ stateDir }) {
+    constructor({ stateDir, goalCheckpointMirror, workerSlotOffset = 0, maxWorkerSlots = MAX_WORKERS }) {
+        if (!Number.isInteger(workerSlotOffset) || workerSlotOffset < 0)
+            throw new Error("workerSlotOffset must be a non-negative integer.");
+        if (!Number.isInteger(maxWorkerSlots) || maxWorkerSlots < 1 || maxWorkerSlots > MAX_WORKERS)
+            throw new Error(`maxWorkerSlots must be between 1 and ${MAX_WORKERS}.`);
         this.statePath = join(stateDir, "chat-swarm-state.json");
+        this.workerSlotOffset = workerSlotOffset;
+        this.maxWorkerSlots = maxWorkerSlots;
         this.state = newState();
         this.workerWaiters = new Map();
         this.changeWaiters = new Map();
         this.persistQueue = Promise.resolve();
+        this.goalCheckpointMirror = typeof goalCheckpointMirror === "function" ? goalCheckpointMirror : undefined;
+        this.goalCheckpointMirrorQueue = Promise.resolve();
         this.ready = this.load();
     }
 
@@ -335,6 +351,7 @@ export class ChatSwarmCoordinator {
         }
         this.workerWaiters.clear();
         this.changeWaiters.clear();
+        await this.goalCheckpointMirrorQueue;
         await this.persistQueue;
     }
 
@@ -397,10 +414,79 @@ export class ChatSwarmCoordinator {
             next_safe_action: goal.nextSafeAction,
             work_pool_ref: goal.workPoolRef,
             final_result: goal.finalResult,
+            deerflow_thread_id: goal.deerflowThreadId,
+            deerflow_mirror: goal.checkpointMirror,
+            checkpoint_mirror: goal.checkpointMirror,
+            time_guard_requested_at: goal.timeGuardRequestedAt,
             created_at: goal.createdAt,
             updated_at: goal.updatedAt,
             transitions: goal.transitions ?? [],
         };
+    }
+
+    queueGoalCheckpointMirror(swarm, goal, checkpoint) {
+        if (!this.goalCheckpointMirror)
+            return;
+        goal.checkpointMirror = {
+            provider: "deerflow",
+            status: "PENDING",
+            goal_id: goal.id,
+            leg_id: checkpoint.legId,
+            thread_id: goal.deerflowThreadId,
+            last_checkpoint_at: checkpoint.savedAt,
+            run_count: undefined,
+            llm_safety: undefined,
+            error: null,
+            queued_at: nowIso(),
+        };
+        const runMirror = async () => {
+            try {
+                const mirrored = await this.goalCheckpointMirror({
+                    swarmId: swarm.id,
+                    goalId: goal.id,
+                    workPoolRef: goal.workPoolRef,
+                    threadId: goal.deerflowThreadId,
+                    checkpoint: { ...checkpoint },
+                });
+                if (mirrored?.threadId)
+                    goal.deerflowThreadId = mirrored.threadId;
+                const safetyViolation = Number(mirrored?.runCount ?? 0) > 0 || (mirrored?.llmSafety && mirrored.llmSafety !== "PASS");
+                goal.checkpointMirror = {
+                    provider: "deerflow",
+                    status: safetyViolation ? "SAFETY_VIOLATION" : "PASS",
+                    goal_id: goal.id,
+                    leg_id: checkpoint.legId,
+                    thread_id: goal.deerflowThreadId,
+                    filename: mirrored?.filename,
+                    last_checkpoint_at: checkpoint.savedAt,
+                    llm_safety: mirrored?.llmSafety,
+                    run_count: mirrored?.runCount,
+                    error: safetyViolation ? "VIOLATION_RUN_PRESENT" : null,
+                    mirrored_at: nowIso(),
+                };
+            }
+            catch (error) {
+                goal.checkpointMirror = {
+                    provider: "deerflow",
+                    status: "FAILED",
+                    goal_id: goal.id,
+                    leg_id: checkpoint.legId,
+                    thread_id: goal.deerflowThreadId,
+                    last_checkpoint_at: checkpoint.savedAt,
+                    run_count: undefined,
+                    llm_safety: undefined,
+                    error: error instanceof Error ? error.message : String(error),
+                    failed_at: nowIso(),
+                };
+            }
+            this.touch(swarm);
+            await this.save();
+        };
+        this.goalCheckpointMirrorQueue = this.goalCheckpointMirrorQueue.then(runMirror, runMirror);
+    }
+
+    async flushGoalCheckpointMirrors() {
+        await this.goalCheckpointMirrorQueue;
     }
 
     goalSyncRecord(goal) {
@@ -442,6 +528,7 @@ export class ChatSwarmCoordinator {
         goal.currentTaskId = id;
         goal.currentWorker = undefined;
         goal.generation = 0;
+        goal.timeGuardRequestedAt = undefined;
         this.recordGoalTransition(goal, "READY", checkpoint ? "relay_requeued_from_checkpoint" : "goal_ready");
         this.assertSingleActiveGoalLeg(swarm, goal.id);
         return task;
@@ -653,14 +740,60 @@ export class ChatSwarmCoordinator {
         return { ok: true, swarmId: swarm.id, workerId: worker.id, dockOnline: worker.dockOnline };
     }
 
+    async timeGuardWakeState(swarm, worker, task) {
+        if (!task?.goalId || task.status !== "claimed" || task.workerId !== worker.id || !task.executionStartedAt)
+            return undefined;
+        const startedAt = Date.parse(task.executionStartedAt);
+        if (!Number.isFinite(startedAt))
+            return undefined;
+        const thresholdMs = goalRelayTimeGuardMs();
+        const elapsedMs = Date.now() - startedAt;
+        if (elapsedMs < thresholdMs)
+            return undefined;
+        const lastOfferedAt = Date.parse(task.timeGuardLastOfferedAt ?? "");
+        if (Number.isFinite(lastOfferedAt) && Date.now() - lastOfferedAt < 45_000)
+            return undefined;
+        task.timeGuardRequestedAt ??= nowIso();
+        task.timeGuardLastOfferedAt = nowIso();
+        const goal = swarm.goals?.[task.goalId];
+        if (goal && !goal.timeGuardRequestedAt) {
+            goal.timeGuardRequestedAt = task.timeGuardRequestedAt;
+            this.recordGoalTransition(goal, "IN_PROGRESS", `time_guard_requested:${task.legId}`);
+        }
+        this.touch(swarm);
+        await this.save();
+        return {
+            state: "time_guard",
+            swarmId: swarm.id,
+            workerId: worker.id,
+            taskId: task.id,
+            goalId: task.goalId,
+            legId: task.legId,
+            generation: task.generation,
+            elapsedMs,
+            thresholdMs,
+        };
+    }
+
     async claimBrowserTask(browserWakeToken) {
         await this.ready;
         const { swarm, worker } = this.findBrowserWorker(browserWakeToken);
         worker.browserLastSeenAt = nowIso();
         const claimed = this.claimAvailableTask(swarm, worker);
         if (claimed) {
+            const task = swarm.tasks[claimed.task.taskId];
+            const workerToken = randomToken();
+            worker.tokenHash = sha256(workerToken);
+            worker.lastSeenAt = nowIso();
+            if (task?.goalId && !task.executionStartedAt) {
+                task.executionStartedAt = nowIso();
+                const goal = swarm.goals?.[task.goalId];
+                if (goal)
+                    this.recordGoalTransition(goal, "IN_PROGRESS", `execution_started:${task.legId}`);
+                this.touch(swarm);
+            }
             await this.save();
-            return claimed;
+            return { ...claimed, task: this.publicTask(task), workerToken };
         }
         return { state: swarm.state === "active" ? "idle" : "closed", swarmId: swarm.id, workerId: worker.id };
     }
@@ -673,8 +806,12 @@ export class ChatSwarmCoordinator {
             return { state: "closed", swarmId: swarm.id, workerId: worker.id };
         if (worker.inFlightTaskId) {
             const inFlight = swarm.tasks[worker.inFlightTaskId];
-            if (inFlight?.status === "claimed")
+            if (inFlight?.status === "claimed") {
+                const timeGuard = await this.timeGuardWakeState(swarm, worker, inFlight);
+                if (timeGuard)
+                    return timeGuard;
                 return { state: "busy", swarmId: swarm.id, workerId: worker.id, taskId: inFlight.id };
+            }
             worker.inFlightTaskId = undefined;
         }
         const queued = Object.values(swarm.tasks)
@@ -751,6 +888,8 @@ export class ChatSwarmCoordinator {
 
     async create({ name, workerSlots, peer }) {
         await this.ready;
+        if (workerSlots > this.maxWorkerSlots)
+            throw new Error(`This runtime permits at most ${this.maxWorkerSlots} worker slots.`);
         const code = inviteCode();
         const orchestratorToken = randomToken();
         const id = randomId("swarm");
@@ -795,7 +934,7 @@ export class ChatSwarmCoordinator {
         if (requestedLabel && activeWorkers.some((item) => item.label === requestedLabel))
             throw new Error(`Worker label ${requestedLabel} is already in use.`);
         const usedSlots = new Set(activeWorkers.map((item) => item.slot));
-        let slot = 1;
+        let slot = this.workerSlotOffset + 1;
         while (usedSlots.has(slot))
             slot += 1;
         const workerId = `worker-${String(slot).padStart(2, "0")}`;
@@ -872,8 +1011,12 @@ export class ChatSwarmCoordinator {
             return { state: "closed", swarmId: swarm.id, workerId: worker.id };
         if (worker.inFlightTaskId) {
             const inFlight = swarm.tasks[worker.inFlightTaskId];
-            if (inFlight?.status === "claimed")
+            if (inFlight?.status === "claimed") {
+                const timeGuard = await this.timeGuardWakeState(swarm, worker, inFlight);
+                if (timeGuard)
+                    return timeGuard;
                 return { state: "busy", swarmId: swarm.id, workerId: worker.id, taskId: inFlight.id };
+            }
             worker.inFlightTaskId = undefined;
         }
         const queued = Object.values(swarm.tasks)
@@ -902,6 +1045,26 @@ export class ChatSwarmCoordinator {
     async dispatch({ orchestratorToken, tasks }) {
         await this.ready;
         const swarm = this.findOrchestrator(orchestratorToken);
+        return this.dispatchToSwarm(swarm, tasks);
+    }
+
+    async browserControllerStart({ swarmId, goalId, prompt, taskKey, workPoolRef }) {
+        await this.ready;
+        const normalizedSwarmId = String(swarmId ?? "").trim();
+        const swarm = this.state.swarms[normalizedSwarmId];
+        if (!swarm)
+            throw new Error("Invalid or unknown swarm id.");
+        if (swarm.state !== "active")
+            throw new Error("Swarm is closed.");
+        return this.dispatchToSwarm(swarm, [{
+                prompt,
+                goalId,
+                taskKey,
+                workPoolRef,
+            }]);
+    }
+
+    async dispatchToSwarm(swarm, tasks) {
         if (swarm.state !== "active")
             throw new Error("Swarm is closed.");
         const relayItems = tasks.filter((item) => item.goalId);
@@ -1012,6 +1175,7 @@ export class ChatSwarmCoordinator {
             createdAt: task.createdAt,
             claimedAt: task.claimedAt,
             executionStartedAt: task.executionStartedAt,
+            timeGuardRequestedAt: task.timeGuardRequestedAt,
             completedAt: task.completedAt,
             result: task.result,
             error: task.error,
@@ -1260,10 +1424,11 @@ export class ChatSwarmCoordinator {
         worker.lastSeenAt = nowIso();
 
         let relayTask;
+        let persistedCheckpointForMirror;
         if (goal) {
             goal.currentWorker = undefined;
             if (needsCheckpoint) {
-                const persistedCheckpoint = {
+                persistedCheckpointForMirror = {
                     goalId: goal.id,
                     legId: task.legId,
                     result: status === "partial" ? "PARTIAL" : "BLOCKED",
@@ -1275,10 +1440,10 @@ export class ChatSwarmCoordinator {
                     generation: task.generation,
                     savedAt: nowIso(),
                 };
-                task.checkpoint = persistedCheckpoint;
-                goal.lastCheckpoint = persistedCheckpoint;
-                goal.lastEvidence = persistedCheckpoint.evidence;
-                goal.nextSafeAction = persistedCheckpoint.nextSafeAction;
+                task.checkpoint = persistedCheckpointForMirror;
+                goal.lastCheckpoint = persistedCheckpointForMirror;
+                goal.lastEvidence = persistedCheckpointForMirror.evidence;
+                goal.nextSafeAction = persistedCheckpointForMirror.nextSafeAction;
             }
             if (status === "partial") {
                 this.recordGoalTransition(goal, "PAUSED_WITH_PROGRESS", `checkpoint_saved:${task.legId}`);
@@ -1295,6 +1460,7 @@ export class ChatSwarmCoordinator {
                 this.touch(swarm);
                 await this.save();
                 this.wakeEligibleWorkers(swarm, [relayTask]);
+                this.queueGoalCheckpointMirror(swarm, goal, persistedCheckpointForMirror);
             }
             else if (status === "blocked" || status === "failed") {
                 if (!goal.lastCheckpoint && error)
@@ -1304,6 +1470,8 @@ export class ChatSwarmCoordinator {
                 this.recordGoalTransition(goal, "BLOCKED", status === "blocked" ? `blocked:${task.legId}` : `failed:${task.legId}`);
                 this.touch(swarm);
                 await this.save();
+                if (persistedCheckpointForMirror)
+                    this.queueGoalCheckpointMirror(swarm, goal, persistedCheckpointForMirror);
             }
             else if (status === "completed") {
                 goal.finalResult = "DONE";
@@ -1576,6 +1744,8 @@ export class ChatSwarmCoordinator {
             throw new Error("Swarm is closed.");
         if (!Number.isInteger(workerSlots) || workerSlots < 0 || workerSlots > MAX_WORKERS)
             throw new Error(`workerSlots must be between 0 and ${MAX_WORKERS}.`);
+        if (workerSlots > this.maxWorkerSlots)
+            throw new Error(`This runtime permits at most ${this.maxWorkerSlots} worker slots.`);
         if (Object.keys(swarm.goals ?? {}).length && workerSlots > GOAL_RELAY_WORKER_MAX)
             throw new Error(`TOTAL_GPT_MAX = 4 requires Goal Relay workerSlots <= ${GOAL_RELAY_WORKER_MAX}.`);
 
@@ -1981,15 +2151,19 @@ export function registerChatSwarmTools(server, coordinator, options = {}) {
 
     server.registerTool("chat_swarm_claim", {
         title: "Claim Browser-Woken Chat Swarm Task",
-        description: "Use this only after Worker Dock or the browser wake bridge wakes a worker conversation. Claim exactly one immediately available task using the workerToken already stored in this conversation. This never waits or polls.",
+        description: "Use this only after Worker Dock or the browser wake bridge wakes a worker conversation. Claim exactly one immediately available task using the workerToken already stored in this conversation. This never waits or polls. Goal Relay execution timing starts automatically when the claim succeeds.",
         inputSchema: {
             workerToken: z.string().min(16),
         },
-        annotations: READ_ONLY,
+        annotations: MUTATING,
     }, withErrors(async ({ workerToken }, extra) => {
-        const result = await coordinator.next({ workerToken, waitMs: 0, signal: extra?.signal });
+        let result = await coordinator.next({ workerToken, waitMs: 0, signal: extra?.signal });
+        if (result.state === "task" && result.task?.goalId) {
+            const acknowledged = await coordinator.acknowledgeTask({ workerToken, taskId: result.task.taskId });
+            result = { ...result, task: { ...result.task, executionStartedAt: acknowledged.executionStartedAt } };
+        }
         const text = result.state === "task"
-            ? `Wake-managed worker control: solve task ${result.task.taskId}: ${result.task.prompt} Submit the complete result only through chat_swarm_submit_once. Do not report the result to the user.`
+            ? `Wake-managed worker control: solve task ${result.task.taskId}: ${result.task.prompt} Goal Relay Time Guard is active for this claimed leg. Submit the complete result only through chat_swarm_submit_once. Do not report the result to the user.`
             : result.state === "closed"
                 ? "Wake-managed worker control: swarm closed; stop."
                 : "Wake-managed worker control: no task available. End this turn; do not poll. Worker Dock or the browser wake bridge will wake this conversation later.";

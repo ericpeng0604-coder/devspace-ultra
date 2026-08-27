@@ -7,6 +7,8 @@ let started = false;
 let stopped = false;
 let lastWakeTaskId = null;
 let lastWakeAt = 0;
+let lastTimeGuardTaskId = null;
+let lastTimeGuardAt = 0;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const setStatus = (text) => {
@@ -36,6 +38,24 @@ async function wakeWorker(event) {
     scrollToBottom: false,
   });
   setStatus("task dispatched to ChatGPT");
+}
+
+async function requestTimeGuardHandoff(event) {
+  const now = Date.now();
+  if (event.taskId === lastTimeGuardTaskId && now - lastTimeGuardAt < 45000) return;
+  lastTimeGuardTaskId = event.taskId;
+  lastTimeGuardAt = now;
+  const openai = window.openai;
+  if (typeof openai?.sendFollowUpMessage !== "function") {
+    setStatus("time guard wake API unavailable");
+    return;
+  }
+  setStatus("time guard - requesting checkpoint");
+  await openai.sendFollowUpMessage({
+    prompt: `[GOAL_RELAY_TIME_GUARD] This active Goal Relay leg has reached its handoff guard (${Math.round((event.elapsedMs || 0) / 60000)} minutes). Stop starting new work. Preserve only truthful progress from this conversation. If the Goal is unfinished, immediately call chat_swarm_submit_once exactly once using the saved workerToken, taskId ${event.taskId}, generation ${event.generation}, status partial, and a complete checkpoint with doneSoFar, remaining, evidence, blocker, and nextSafeAction. After PARTIAL succeeds, end this turn; Goal Relay will automatically create the next Leg and wake another eligible GPT to continue from the checkpoint. If the Goal is genuinely complete already, submit completed instead. Do not report progress to the user.`,
+    scrollToBottom: false,
+  });
+  setStatus("time guard sent to ChatGPT");
 }
 
 async function consumeStream(workerToken) {
@@ -69,6 +89,7 @@ async function consumeStream(workerToken) {
         continue;
       }
       if (event.type === "task_available") await wakeWorker(event);
+      if (event.type === "time_guard") await requestTimeGuardHandoff(event);
       if (event.type === "closed") {
         stopped = true;
         setStatus("swarm closed");

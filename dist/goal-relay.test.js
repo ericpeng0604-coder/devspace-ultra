@@ -5,6 +5,27 @@ import { join } from "node:path";
 import { ChatSwarmCoordinator } from "./chat-swarm.js";
 
 const temp = await mkdtemp(join(tmpdir(), "devspace-goal-relay-"));
+const mirrorCalls = [];
+const goalCheckpointMirror = async ({ goalId, workPoolRef, threadId, checkpoint }) => {
+    if (goalId === "GOAL-MIRROR-FAIL")
+        throw new Error("synthetic DeerFlow outage");
+    const resolvedThreadId = threadId || `deerflow-${goalId}`;
+    mirrorCalls.push({ goalId, workPoolRef, threadId: resolvedThreadId, checkpoint });
+    if (goalId === "GOAL-MIRROR-VIOLATION") {
+        return {
+            threadId: resolvedThreadId,
+            filename: `${checkpoint.legId}.json`,
+            llmSafety: "VIOLATION_RUN_PRESENT",
+            runCount: 1,
+        };
+    }
+    return {
+        threadId: resolvedThreadId,
+        filename: `${checkpoint.legId}.json`,
+        llmSafety: "PASS",
+        runCount: 0,
+    };
+};
 
 function handoff(label, blocker = "NONE") {
     return {
@@ -26,7 +47,7 @@ async function activeLegCount(coordinator, orchestratorToken, goalId) {
 }
 
 try {
-    const c = new ChatSwarmCoordinator({ stateDir: temp });
+    const c = new ChatSwarmCoordinator({ stateDir: temp, goalCheckpointMirror });
     const created = await c.create({ name: "goal-relay-focused", workerSlots: 3, peer: { identitySource: "test" } });
     const workers = [];
     for (let i = 0; i < 3; i++) {
@@ -94,6 +115,15 @@ try {
     assert.equal(partialA.goal.last_checkpoint.doneSoFar, "DONE-A");
     assert.equal(partialA.goal.status, "READY");
     assert.equal(await activeLegCount(c, created.orchestratorToken, "GOAL-RELAY-SMOKE-001"), 1);
+    await c.flushGoalCheckpointMirrors();
+    assert.equal(mirrorCalls.length, 1);
+    assert.equal(mirrorCalls[0].checkpoint.doneSoFar, "DONE-A");
+    const mirroredA = await c.goalStatus({ orchestratorToken: created.orchestratorToken, goalId: "GOAL-RELAY-SMOKE-001" });
+    assert.equal(mirroredA.goals[0].deerflow_thread_id, "deerflow-GOAL-RELAY-SMOKE-001");
+    assert.equal(mirroredA.goals[0].checkpoint_mirror.status, "PASS");
+    assert.equal(mirroredA.goals[0].deerflow_mirror.status, "PASS");
+    assert.equal(mirroredA.goals[0].deerflow_mirror.run_count, 0);
+    assert.equal(mirroredA.goals[0].deerflow_mirror.llm_safety, "PASS");
 
     // Once PARTIAL created the next Leg, a late submit from the old Leg is stale.
     await assert.rejects(
@@ -173,6 +203,10 @@ try {
     });
     assert.equal(partialB.relayTask.legId, "LEG-003");
     assert.equal(await activeLegCount(c, created.orchestratorToken, "GOAL-RELAY-SMOKE-001"), 1);
+    await c.flushGoalCheckpointMirrors();
+    assert.equal(mirrorCalls.length, 2);
+    assert.equal(mirrorCalls[1].threadId, "deerflow-GOAL-RELAY-SMOKE-001");
+    assert.equal(mirrorCalls[1].checkpoint.doneSoFar, "DONE-B");
 
     const leg3 = await c.next({ workerToken: workers[2].workerToken, waitMs: 0 });
     assert.equal(leg3.task.legId, "LEG-003");
@@ -219,6 +253,90 @@ try {
     assert.equal(await activeLegCount(c, created.orchestratorToken, "GOAL-RELAY-BLOCKED"), 0);
     const blockedSafety = await c.goalSafetyNet({ orchestratorToken: created.orchestratorToken });
     assert.equal(blockedSafety.repaired.some((item) => item.goalId === "GOAL-RELAY-BLOCKED"), false);
+    await c.flushGoalCheckpointMirrors();
+    assert.equal(mirrorCalls.length, 3);
+    assert.equal(mirrorCalls[2].checkpoint.result, "BLOCKED");
+    const blockedMirrored = await c.goalStatus({ orchestratorToken: created.orchestratorToken, goalId: "GOAL-RELAY-BLOCKED" });
+    assert.equal(blockedMirrored.goals[0].deerflow_mirror.status, "PASS");
+    assert.equal(blockedMirrored.goals[0].deerflow_mirror.run_count, 0);
+
+    // A DeerFlow mirror outage must never block the local durable checkpoint or
+    // immediate Goal Relay requeue. The mirror is explicitly secondary evidence.
+    await c.dispatch({
+        orchestratorToken: created.orchestratorToken,
+        tasks: [{ prompt: "Mirror failure must not stop relay", goalId: "GOAL-MIRROR-FAIL", taskKey: "goal-mirror-fail" }],
+    });
+    const mirrorFailClaim = await c.next({ workerToken: workers[0].workerToken, waitMs: 0 });
+    await c.acknowledgeTask({ workerToken: workers[0].workerToken, taskId: mirrorFailClaim.task.taskId });
+    const mirrorFailPartial = await c.submit({
+        workerToken: workers[0].workerToken,
+        taskId: mirrorFailClaim.task.taskId,
+        generation: mirrorFailClaim.task.generation,
+        status: "partial",
+        checkpoint: handoff("MIRROR-FAIL"),
+        result: "local relay must continue",
+        waitForNextMs: 0,
+    });
+    assert.equal(mirrorFailPartial.relayTask.legId, "LEG-002");
+    assert.equal(await activeLegCount(c, created.orchestratorToken, "GOAL-MIRROR-FAIL"), 1);
+    await c.flushGoalCheckpointMirrors();
+    const mirrorFailStatus = await c.goalStatus({ orchestratorToken: created.orchestratorToken, goalId: "GOAL-MIRROR-FAIL" });
+    assert.equal(mirrorFailStatus.goals[0].checkpoint_mirror.status, "FAILED");
+    assert.match(mirrorFailStatus.goals[0].checkpoint_mirror.error, /synthetic DeerFlow outage/);
+    const mirrorFailLeg2 = await c.next({ workerToken: workers[1].workerToken, waitMs: 0 });
+    assert.equal(mirrorFailLeg2.task.goalId, "GOAL-MIRROR-FAIL");
+    await c.acknowledgeTask({ workerToken: workers[1].workerToken, taskId: mirrorFailLeg2.task.taskId });
+    const mirrorFailDone = await c.submit({
+        workerToken: workers[1].workerToken,
+        taskId: mirrorFailLeg2.task.taskId,
+        generation: mirrorFailLeg2.task.generation,
+        status: "completed",
+        result: "mirror outage did not block completion",
+        waitForNextMs: 0,
+    });
+    assert.equal(mirrorFailDone.goal.status, "READY_FOR_REVIEW");
+    assert.equal(mirrorFailDone.goal.final_result, "DONE");
+    await c.goalReview({ orchestratorToken: created.orchestratorToken, goalId: "GOAL-MIRROR-FAIL", decision: "done" });
+
+    // LLM safety is fail-closed even though Goal Relay availability is fail-open.
+    // An unexpected DeerFlow run is recorded as a safety violation, while the
+    // locally durable continuation remains available to the next GPT Worker.
+    await c.dispatch({
+        orchestratorToken: created.orchestratorToken,
+        tasks: [{ prompt: "Record run safety violation without blocking relay", goalId: "GOAL-MIRROR-VIOLATION", taskKey: "goal-mirror-violation" }],
+    });
+    const violationClaim = await c.next({ workerToken: workers[0].workerToken, waitMs: 0 });
+    await c.acknowledgeTask({ workerToken: workers[0].workerToken, taskId: violationClaim.task.taskId });
+    const violationPartial = await c.submit({
+        workerToken: workers[0].workerToken,
+        taskId: violationClaim.task.taskId,
+        generation: violationClaim.task.generation,
+        status: "partial",
+        checkpoint: handoff("VIOLATION"),
+        result: "local relay remains authoritative",
+        waitForNextMs: 0,
+    });
+    assert.equal(violationPartial.relayTask.legId, "LEG-002");
+    assert.equal(await activeLegCount(c, created.orchestratorToken, "GOAL-MIRROR-VIOLATION"), 1);
+    await c.flushGoalCheckpointMirrors();
+    const violationStatus = await c.goalStatus({ orchestratorToken: created.orchestratorToken, goalId: "GOAL-MIRROR-VIOLATION" });
+    assert.equal(violationStatus.goals[0].deerflow_mirror.status, "SAFETY_VIOLATION");
+    assert.equal(violationStatus.goals[0].deerflow_mirror.run_count, 1);
+    assert.equal(violationStatus.goals[0].deerflow_mirror.llm_safety, "VIOLATION_RUN_PRESENT");
+    assert.equal(violationStatus.goals[0].deerflow_mirror.error, "VIOLATION_RUN_PRESENT");
+    const violationLeg2 = await c.next({ workerToken: workers[1].workerToken, waitMs: 0 });
+    assert.equal(violationLeg2.task.goalId, "GOAL-MIRROR-VIOLATION");
+    await c.acknowledgeTask({ workerToken: workers[1].workerToken, taskId: violationLeg2.task.taskId });
+    const violationDone = await c.submit({
+        workerToken: workers[1].workerToken,
+        taskId: violationLeg2.task.taskId,
+        generation: violationLeg2.task.generation,
+        status: "completed",
+        result: "Goal Relay completion survives DeerFlow safety violation",
+        waitForNextMs: 0,
+    });
+    assert.equal(violationDone.goal.status, "READY_FOR_REVIEW");
+    await c.goalReview({ orchestratorToken: created.orchestratorToken, goalId: "GOAL-MIRROR-VIOLATION", decision: "done" });
 
     // If a worker dies after execution started but before any checkpoint, fail
     // closed and preserve an explicit blocker instead of inventing progress.
@@ -294,6 +412,12 @@ try {
         workerDeathWithoutCheckpoint: "FAIL_CLOSED",
         scheduledSafetyNetDuplicateRelay: 0,
         goalRestartFromZero: 0,
+        deerflowMirrorSuccess: "PASS",
+        deerflowOfflineNonBlocking: "PASS",
+        deerflowThreadReuse: "PASS",
+        deerflowRunSafety: "PASS",
+        deerflowBlockedMirror: "PASS",
+        deerflowDoneNonBlocking: "PASS",
         totalGptMax: 4,
         smokeLegs: 3,
         finalResult: "DONE",

@@ -15,12 +15,32 @@
 </head>
 <body>
   <h1>Chat Swarm Wake Bridge</h1>
+  <label for="runtimeProfile">DevSpace runtime</label>
+  <select id="runtimeProfile">
+    <option value="production">PROD :7676 (worker-01–worker-03)</option>
+    <option value="test">TEST :7677 (worker-04–worker-05)</option>
+  </select>
   <label for="baseUrl">DevSpace base URL</label>
   <input id="baseUrl" autocomplete="url" spellcheck="false" placeholder="https://your-devspace.example.com">
   <label for="invite">Invite code</label>
   <input id="invite" autocomplete="off" spellcheck="false" placeholder="C984634D1BEE">
   <button id="activate">Activate current tab</button>
   <div id="status"></div>
+  <hr>
+  <h2 style="font-size:13px;margin:12px 0 6px">Browser-Native Controller Start (TEST)</h2>
+  <label for="swarmId">Existing swarm ID</label>
+  <input id="swarmId" value="swarm_df690d458eb4853a" autocomplete="off" spellcheck="false">
+  <label for="goalId">Goal ID</label>
+  <input id="goalId" value="GOAL-BROWSER-NATIVE-START" autocomplete="off" spellcheck="false">
+  <label for="goalPrompt">Goal prompt</label>
+  <textarea id="goalPrompt" rows="4" style="box-sizing:border-box;width:100%;padding:7px 8px" spellcheck="false">Browser-Native Controller Start live handoff.</textarea>
+  <label for="taskKey">Task key</label>
+  <input id="taskKey" value="goal-browser-native-start" autocomplete="off" spellcheck="false">
+  <label for="workPoolRef">Work Pool ref</label>
+  <input id="workPoolRef" value="swarm_df690d458eb4853a" autocomplete="off" spellcheck="false">
+  <button id="startGoal">Start Goal</button>
+  <div id="controllerStatus"></div>
+  <script src="profiles.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

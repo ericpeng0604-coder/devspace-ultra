@@ -4,6 +4,7 @@
   globalThis[INSTANCE_KEY] = true;
 
   let baseUrl = null;
+  let runtimeProfile = null;
   const BIND_RE = /\[\[CHAT_SWARM_BIND:([A-Za-z0-9_-]{16,128})\]\]/;
   const INVITE_RE = /invite\s*code\s*[:：]\s*`?([A-Fa-f0-9]{12,64})`?/i;
   const JOIN_BROWSER_RE = /chat[_\s-]*swarm[_\s-]*join[_\s-]*browser/i;
@@ -18,6 +19,8 @@
   const pageInstanceKey = `${location.origin}${location.pathname}#${crypto.randomUUID()}`;
   let lastWakeTaskId = null;
   let lastWakeAt = 0;
+  let lastTimeGuardTaskId = null;
+  let lastTimeGuardAt = 0;
   let reconnectDelay = 1000;
   let indicator;
 
@@ -36,9 +39,15 @@
 
   async function getBaseUrl() {
     if (baseUrl) return baseUrl;
-    const saved = await chrome.storage.local.get(['devspaceBaseUrl']);
+    const saved = await chrome.storage.local.get(['devspaceBaseUrl', 'devspaceRuntimeProfile']);
     baseUrl = normalizeBaseUrl(saved.devspaceBaseUrl);
+    runtimeProfile = chatSwarmProfileById(saved.devspaceRuntimeProfile) || chatSwarmProfileForBaseUrl(baseUrl);
     return baseUrl;
+  }
+
+  function runtimeLabel() {
+    const profile = runtimeProfile || chatSwarmProfileForBaseUrl(baseUrl);
+    return profile ? `${profile.label} :${new URL(profile.baseUrl).port}` : 'UNKNOWN RUNTIME';
   }
 
   const pageKey = () => STORAGE_PREFIX + "binding";
@@ -69,7 +78,7 @@
   }
 
   function setIndicator(text) {
-    ensureIndicator().textContent = text;
+    ensureIndicator().textContent = `${runtimeLabel()} • ${text}`;
   }
 
   async function storageGet(key) {
@@ -270,6 +279,10 @@
     }
 
     const task = claim.task;
+    if (claim.workerToken) {
+      boundWorkerToken = claim.workerToken;
+      await storageSet(pageKey(), { browserWakeToken: boundToken, workerId: boundWorkerId, workerToken: boundWorkerToken });
+    }
     setIndicator(`Swarm ${boundWorkerId}: task ready`);
     for (let attempt = 0; attempt < 30; attempt++) {
       if (isGenerating()) {
@@ -305,6 +318,44 @@
     setIndicator(`Swarm ${boundWorkerId}: wake blocked`);
   }
 
+  async function sendTimeGuard(event) {
+    const now = Date.now();
+    if (event.taskId === lastTimeGuardTaskId && now - lastTimeGuardAt < 45000) return;
+    lastTimeGuardTaskId = event.taskId;
+    lastTimeGuardAt = now;
+    setIndicator(`Swarm ${boundWorkerId}: time guard`);
+    const message = `[GOAL_RELAY_TIME_GUARD] This active Goal Relay leg has reached its handoff guard (${Math.round((event.elapsedMs || 0) / 60000)} minutes). Stop starting new work. Preserve only truthful progress from this conversation. If unfinished, immediately call chat_swarm_submit_once exactly once with workerToken ${boundWorkerToken}, taskId ${event.taskId}, generation ${event.generation}, status partial, and a complete checkpoint with doneSoFar, remaining, evidence, blocker, and nextSafeAction. After PARTIAL succeeds, end this turn. Goal Relay will automatically create the next Leg and wake another eligible GPT to continue from the checkpoint. If the Goal is genuinely complete already, submit completed instead. Do not report progress to the user.`;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (isGenerating()) {
+        await sleep(1000);
+        continue;
+      }
+      const composer = findComposer();
+      if (!composer || composerText(composer)) {
+        await sleep(1000);
+        continue;
+      }
+      setComposerText(composer, message);
+      await sleep(250);
+      const send = findSendButton();
+      if (send) {
+        send.click();
+        setIndicator(`Swarm ${boundWorkerId}: checkpoint requested`);
+        return;
+      }
+      composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+      composer.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+      await sleep(500);
+      if (isGenerating() || !composerText(composer)) {
+        setIndicator(`Swarm ${boundWorkerId}: checkpoint requested`);
+        return;
+      }
+      await sleep(1000);
+    }
+    lastTimeGuardTaskId = null;
+    setIndicator(`Swarm ${boundWorkerId}: time guard retrying`);
+  }
+
   async function consumeStream(token, signal) {
     const response = await fetch(`${await getBaseUrl()}/chat-swarm/browser-events`, {
       method: "GET",
@@ -335,6 +386,7 @@
         let event;
         try { event = JSON.parse(dataLine.slice(5).trim()); } catch { continue; }
         if (event.type === "task_available") void sendWake(event.taskId);
+        else if (event.type === "time_guard") void sendTimeGuard(event);
         else if (event.type === "busy") setIndicator(`Swarm ${boundWorkerId}: working`);
         else if (event.type === "parked") setIndicator(`Swarm ${boundWorkerId}: parked`);
         else if (event.type === "closed") {
@@ -388,6 +440,8 @@
     if (message?.type !== "chat-swarm-activate") return false;
     try {
       if (message.baseUrl) baseUrl = normalizeBaseUrl(message.baseUrl);
+      runtimeProfile = chatSwarmProfileById(message.runtimeProfile) || chatSwarmProfileForBaseUrl(baseUrl);
+      if (!runtimeProfile || runtimeProfile.baseUrl !== baseUrl) throw new Error('The selected Browser Bridge runtime does not match its Base URL.');
     } catch (error) {
       sendResponse({ ok: false, error: error.message });
       return false;

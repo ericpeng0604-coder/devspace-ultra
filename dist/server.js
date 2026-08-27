@@ -32,6 +32,7 @@ import { CHAT_SWARM_WORKER_UI_URI, ChatSwarmCoordinator, registerChatSwarmTools 
 import { registerChatSwarmClassicRuntimeTools } from "./chat-swarm-classic-runtime.js";
 import { BrowserControlCoordinator, registerBrowserControlTools } from "./browser-control.js";
 import { CapabilityRuntime, registerCapabilityTools } from "./capability-runtime.js";
+import { DeerFlowBridge, createGoalCheckpointMirror, registerDeerFlowTools } from "./deerflow-bridge.js";
 // MCP clients can reconnect without closing the previous transport. Bound stale
 // session retention so abandoned MCP servers do not accumulate for the life of the process.
 const MCP_SESSION_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
@@ -656,7 +657,7 @@ function registerCodexProcessTools(server, config, workspaces, processSessions) 
         });
     });
 }
-function createMcpServer(config, workspaces, reviewCheckpoints, processSessions, localAgentProviders, incomingArtifactAdapters, chatSwarm, browserControl, capabilityRuntime) {
+function createMcpServer(config, workspaces, reviewCheckpoints, processSessions, localAgentProviders, incomingArtifactAdapters, chatSwarm, browserControl, capabilityRuntime, deerFlowBridge) {
     const server = new McpServer({
         name: "devspace",
         title: "DevSpace",
@@ -722,6 +723,7 @@ function createMcpServer(config, workspaces, reviewCheckpoints, processSessions,
     registerChatSwarmClassicRuntimeTools(server, chatSwarm);
     registerBrowserControlTools(server, browserControl);
     registerCapabilityTools(server, capabilityRuntime);
+    registerDeerFlowTools(server, deerFlowBridge, z);
     registerAppTool(server, "open_workspace", {
         title: "Open workspace",
         description: "Open a local project directory as a coding workspace. Call this once per project folder or worktree before reading, editing, searching, writing, showing changes, or running commands. Reuse the returned workspaceId for later calls in the same folder; do not call open_workspace again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. By default this opens the actual checkout; set mode=\"worktree\" when the user asks for an isolated or parallel coding session. Returns a workspaceId, loaded root project instructions, and nested instruction file paths the model should read before working in those directories.",
@@ -1493,7 +1495,16 @@ export function createServer(config = loadConfig(), options = {}) {
     const workspaces = new WorkspaceRegistry(config, workspaceStore);
     const reviewCheckpoints = createReviewCheckpointManager();
     const processSessions = new ProcessSessionManager();
-    const chatSwarm = new ChatSwarmCoordinator({ stateDir: config.stateDir });
+    const deerFlowBridge = new DeerFlowBridge();
+    const goalCheckpointMirror = createGoalCheckpointMirror(deerFlowBridge);
+    const workerSlotOffset = Number(process.env.DEVSPACE_CHAT_SWARM_WORKER_SLOT_OFFSET ?? 0);
+    const maxWorkerSlots = Number(process.env.DEVSPACE_CHAT_SWARM_MAX_WORKER_SLOTS ?? 32);
+    const chatSwarm = new ChatSwarmCoordinator({
+        stateDir: config.stateDir,
+        goalCheckpointMirror,
+        workerSlotOffset,
+        maxWorkerSlots,
+    });
     const browserControl = new BrowserControlCoordinator({ stateDir: config.stateDir });
     const capabilityRuntime = new CapabilityRuntime({
         enabled: config.pluginsEnabled,
@@ -1754,6 +1765,46 @@ export function createServer(config = loadConfig(), options = {}) {
             res.status(409).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
+    const setChatSwarmBrowserCors = (res, methods = "POST, OPTIONS") => {
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.setHeader("Access-Control-Allow-Methods", methods);
+        res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+        res.setHeader("Cache-Control", "no-store");
+    };
+    const isLoopbackRequest = (req) => {
+        const remoteAddress = String(req.socket?.remoteAddress ?? "");
+        return remoteAddress === "127.0.0.1" || remoteAddress === "::1" || remoteAddress === "::ffff:127.0.0.1";
+    };
+    app.options("/chat-swarm/browser-controller-start", (_req, res) => {
+        setChatSwarmBrowserCors(res);
+        res.sendStatus(204);
+    });
+    app.post("/chat-swarm/browser-controller-start", express.json({ limit: "1mb" }), async (req, res) => {
+        setChatSwarmBrowserCors(res);
+        if (!isLoopbackRequest(req)) {
+            res.status(403).json({ ok: false, error: "Browser Controller Start is loopback-only." });
+            return;
+        }
+        try {
+            const result = await chatSwarm.browserControllerStart({
+                swarmId: req.body?.swarmId,
+                goalId: req.body?.goalId,
+                prompt: req.body?.prompt,
+                taskKey: req.body?.taskKey,
+                workPoolRef: req.body?.workPoolRef,
+            });
+            const leg001 = result.tasks?.length === 1 && result.tasks[0]?.legId === "LEG-001";
+            res.json({
+                ...result,
+                browserControllerStart: "PASS",
+                mcpRequired: "NO",
+                leg001Dispatched: leg001 ? "PASS" : "FAIL",
+            });
+        }
+        catch (error) {
+            res.status(409).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
     app.options("/chat-swarm/browser-claim", (_req, res) => {
         res.setHeader("Access-Control-Allow-Origin", "*");
         res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -1819,6 +1870,11 @@ export function createServer(config = loadConfig(), options = {}) {
                 send({ type: "closed", workerId: state.workerId });
                 stopped = true;
                 res.end();
+                return;
+            }
+            if (state.state === "time_guard") {
+                send({ type: "time_guard", workerId: state.workerId, taskId: state.taskId, goalId: state.goalId, legId: state.legId, generation: state.generation, elapsedMs: state.elapsedMs, thresholdMs: state.thresholdMs });
+                lastState = "time_guard";
                 return;
             }
             if (state.state === "task_available") {
@@ -1913,6 +1969,11 @@ export function createServer(config = loadConfig(), options = {}) {
                 send({ type: "closed", workerId: state.workerId });
                 stopped = true;
                 res.end();
+                return;
+            }
+            if (state.state === "time_guard") {
+                send({ type: "time_guard", workerId: state.workerId, taskId: state.taskId, goalId: state.goalId, legId: state.legId, generation: state.generation, elapsedMs: state.elapsedMs, thresholdMs: state.thresholdMs });
+                lastState = "time_guard";
                 return;
             }
             if (state.state === "task_available") {
@@ -2039,7 +2100,7 @@ export function createServer(config = loadConfig(), options = {}) {
                         });
                     }
                 };
-                const server = createMcpServer(config, workspaces, reviewCheckpoints, processSessions, localAgentProviders, incomingArtifactAdapters, chatSwarm, browserControl, capabilityRuntime);
+                const server = createMcpServer(config, workspaces, reviewCheckpoints, processSessions, localAgentProviders, incomingArtifactAdapters, chatSwarm, browserControl, capabilityRuntime, deerFlowBridge);
                 await server.connect(transport);
             }
             else {
