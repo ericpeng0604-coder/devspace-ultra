@@ -1,0 +1,27 @@
+{
+  "id": "sts1-candidate-integration-publish-hot",
+  "name": "STS1 Candidate Integration Publish Hot Adapter",
+  "version": "1.0.0",
+  "description": "Create the STS1 candidate integration branch from exact main and publish only the three Integration v1 files.",
+  "tools": [
+    {
+      "name": "publish",
+      "description": "Create gpt/sts1-candidate-integration-v1 from exact main and publish only the Integration v1 module, tests, and docs.",
+      "command": "node",
+      "args": ["publish.mjs"],
+      "cwd": ".",
+      "input": "json-stdin",
+      "inputSchema": {
+        "type": "object",
+        "required": ["repoPath", "expectedBase", "message"],
+        "properties": {
+          "repoPath": {"type": "string", "minLength": 1},
+          "expectedBase": {"type": "string", "pattern": "^[0-9a-fA-F]{40}$"},
+          "message": {"type": "string", "minLength": 1, "maxLength": 200}
+        },
+        "additionalProperties": false
+      },
+      "timeoutMs": 60000
+    }
+  ]
+}

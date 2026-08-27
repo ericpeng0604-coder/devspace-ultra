@@ -1,0 +1,7 @@
+{
+  "id": "devspace-fast-path-advanced",
+  "name": "DevSpace Fast Path Advanced",
+  "version": "1.0.0",
+  "description": "Three reusable speed-focused skills for task resume, git-diff routing, and test-result reuse.",
+  "skills": ["skills"]
+}

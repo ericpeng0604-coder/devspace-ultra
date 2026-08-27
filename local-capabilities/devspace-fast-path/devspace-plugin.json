@@ -1,0 +1,7 @@
+{
+  "id": "devspace-fast-path",
+  "name": "DevSpace Fast Path",
+  "version": "1.0.0",
+  "description": "Four reusable speed-focused skills for parallel batching, repository hot indexing, targeted smart tests, and hot-adapter reuse.",
+  "skills": ["skills"]
+}

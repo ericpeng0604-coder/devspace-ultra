@@ -45,7 +45,44 @@ assert.ok(
     "Swarm Fast Path must be wired into the default server instructions",
 );
 
+const requiredLeasePhrases = [
+    "AI_WORK_REGISTRY concurrency ownership",
+    "ai_work_lease_status",
+    "ai_work_lease(action=acquire)",
+    "remote-branch compare-and-swap",
+    "fail closed on conflicts or stale state",
+    "ai_work_lease(action=heartbeat)",
+    "ai_work_lease(action=release)",
+];
+for (const phrase of requiredLeasePhrases) {
+    assert.ok(instructionsSource.includes(phrase), `serverInstructions() missing AI work lease rule: ${phrase}`);
+}
+
+const requiredBatchModePhrases = [
+    "Tool-card Batch Mode",
+    "one tool call per logical phase",
+    "two or more independent read-only inspections",
+    "combine them into one shell or exec_command invocation",
+    "Prefer one rg/grep/find/ls shell call",
+    "Batch git status, HEAD/log, diff checks, searches, compile checks, and targeted tests",
+    "Do not batch true dependencies",
+    "Never hide failures",
+    "minimum focused follow-up call",
+    "do not repeat an already successful check",
+];
+for (const phrase of requiredBatchModePhrases) {
+    assert.ok(instructionsSource.includes(phrase), `serverInstructions() missing Tool-card Batch Mode rule: ${phrase}`);
+}
+assert.ok(
+    instructionsSource.includes("${batchToolInstruction}${capabilityInstruction}"),
+    "Tool-card Batch Mode must be wired into default server instructions",
+);
+
 console.log(JSON.stringify({
     serverInstructionsFastPath: true,
     rulesChecked: requiredFastPathPhrases.length,
+    aiWorkLeaseInstructions: true,
+    leaseRulesChecked: requiredLeasePhrases.length,
+    toolCardBatchMode: true,
+    batchModeRulesChecked: requiredBatchModePhrases.length,
 }));
